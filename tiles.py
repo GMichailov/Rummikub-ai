@@ -112,7 +112,7 @@ def candidate_melds(pool: Pool) -> list[Meld]:
                 if concretes and gaps <= jokers:
                     out.add(_canonical(concretes + [JOKER] * gaps))
 
-    return list(out)
+    return sorted(out, key=lambda m: (len(m), tuple(meld_sort_key(t) for t in m)))
 
 
 def _selftest() -> None:
