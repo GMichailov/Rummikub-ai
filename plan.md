@@ -1,5 +1,9 @@
 # Rummikub AI — Implementation Plan
 
+> **Status: complete.** All phases implemented, self-tests pass, validated across
+> 2–4 players (zero-sum scoring, 106-tile conservation, all board states legal),
+> reproducible per seed. See `git log` for the per-phase commits.
+
 ## Goal
 A compact, fully-typed Python implementation of Rummikub: the game rules, a
 combinatorial table solver, and autonomous AI players, plus a runner that
