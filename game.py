@@ -41,7 +41,7 @@ def find_best_play(
     board_melds: list[Meld],
     *,
     initial: bool = False,
-    max_nodes: int = 200_000,
+    max_nodes: int = 15_000,
 ) -> Play | None:
     """Best legal play as a full resulting table, or None if no play exists.
 
@@ -49,116 +49,182 @@ def find_best_play(
     the table freely (the returned melds cover every board tile and use as many
     rack tiles as the search can find within `max_nodes`). The initial meld uses
     only rack tiles scoring >= 30 and carries the existing table through intact.
+
+    Tiles are encoded to small ints for the hot search (cheap hashing); melds are
+    decoded back to tiles only for the returned play.
     """
-    cands = candidate_melds(board + rack)
-    indexed = [(c, Counter(c), meld_value(c)) for c in cands]
-    by_tile: dict[Tile, list[tuple[Meld, Pool, int]]] = defaultdict(list)
-    for item in indexed:
-        for t in item[1]:
-            by_tile[t].append(item)
+    full = board + rack
+    tid: dict[Tile, int] = {}
+    cands: list[tuple[tuple[tuple[int, int], ...], int, int, Meld]] = []
+    for meld in candidate_melds(full):
+        pairs = tuple((tid.setdefault(t, len(tid)), c) for t, c in Counter(meld).items())
+        cands.append((pairs, len(meld), meld_value(meld), meld))
+    by_size = sorted(cands, key=lambda x: x[1], reverse=True)
+    by_tile: dict[int, list] = defaultdict(list)
+    for cand in cands:
+        for i, _ in cand[0]:
+            by_tile[i].append(cand)
 
-    nodes = [0]
+    full_pool = {tid.setdefault(t, len(tid)): c for t, c in full.items()}
     board_count = sum(board.values())
-
-    def pack(pool: Pool, min_value: int) -> tuple[int, list[Meld]] | None:
-        """Maximize tiles using disjoint melds drawn from `pool` with total
-        value >= min_value. Index-branching DFS with an optimistic bound."""
-        avail = [(c, cm, v) for (c, cm, v) in indexed if cm <= pool]
-        avail.sort(key=lambda x: x[2], reverse=True)
-        best: list[tuple[int, list[Meld]] | None] = [None]
-
-        def rec(
-            i: int, pool: Pool, tiles: int, value: int, chosen: list[Meld], pool_tiles: int
-        ) -> None:
-            if nodes[0] > max_nodes:
-                return
-            nodes[0] += 1
-            if best[0] is not None and tiles + pool_tiles <= best[0][0]:
-                return
-            if value >= min_value and (best[0] is None or tiles > best[0][0]):
-                best[0] = (tiles, chosen)
-            if i == len(avail):
-                return
-            c, cm, v = avail[i]
-            if cm <= pool:
-                rec(i + 1, pool - cm, tiles + len(c), value + v, chosen + [c], pool_tiles - len(c))
-            rec(i + 1, pool, tiles, value, chosen, pool_tiles)
-
-        rec(0, Counter(pool), 0, 0, [], sum(pool.values()))
-        return best[0]
+    nodes = [0]
 
     if initial:
-        sol = pack(Counter(rack), 30)
+        rack_pool = {tid[t]: c for t, c in rack.items()}
+        sol = _pack_value(cands, rack_pool, 30, max_nodes, nodes)
         return None if sol is None else Play(list(board_melds) + sol[1])
 
-    must = Counter(board)
-    if not must:  # empty table: just play melds from the rack
-        sol = pack(Counter(rack), 0)
-        return Play(list(sol[1])) if (sol and sol[0] >= 1) else None
+    must = {tid[t]: c for t, c in board.items()}
+    if not must:  # empty table: play melds from the rack
+        rack_pool = {tid[t]: c for t, c in rack.items()}
+        tiles, melds = _greedy_pack(by_size, rack_pool)
+        return Play(melds) if tiles >= 1 else None
 
-    best: list[tuple[int, list[Meld]] | None] = [
-        _greedy_cover(Counter(board + rack), must, by_tile, board_count)
-    ]
+    best = list(_greedy_cover(by_tile, dict(full_pool), must))  # [cover_tiles, melds|None]
 
-    def dfs(pool: Pool, must: Pool, chosen_tiles: int, chosen: list[Meld]) -> None:
+    def finish() -> Play | None:
+        cover_tiles, cover_melds = best
+        if cover_melds is None:
+            return None
+        remaining = dict(full_pool)
+        for m in cover_melds:
+            for t in m:
+                remaining[tid[t]] -= 1
+        rem_tiles, rem_melds = _greedy_pack(by_size, remaining)
+        if cover_tiles + rem_tiles - board_count < 1:
+            return None
+        return Play(list(cover_melds) + rem_melds)
+
+    if any(i not in by_tile for i in must):  # a board tile in no meld: uncoverable
+        return finish()
+
+    pool = dict(full_pool)
+    work = dict(must)
+    chosen: list[Meld] = []
+
+    def dfs(chosen_tiles: int) -> None:
         if nodes[0] > max_nodes:
             return
         nodes[0] += 1
-        if not must:
-            extra = pack(pool, 0)
-            total = chosen_tiles + (extra[0] if extra else 0)
-            if total - board_count >= 1 and (best[0] is None or total > best[0][0]):
-                best[0] = (total, chosen + (extra[1] if extra else []))
+        if not work:
+            if chosen_tiles > best[0]:
+                best[0] = chosen_tiles
+                best[1] = list(chosen)
             return
-        target, tcount = _mrv(must, pool, by_tile)
-        if target is None:
-            return  # some board tile can't be covered -> dead branch
-        for c, cm, _v in by_tile[target]:
-            if cm <= pool:
-                dfs(pool - cm, must - (cm & must), chosen_tiles + len(c), chosen + [c])
+        target = min(work, key=lambda i: len(by_tile[i]))
+        for pairs, length, _v, meld in by_tile[target]:
+            if any(pool.get(i, 0) < c for i, c in pairs):
+                continue
+            pool_undo: list[tuple[int, int]] = []
+            work_undo: list[tuple[int, int]] = []
+            for i, c in pairs:
+                pv = pool.get(i, 0)
+                pool[i] = pv - c
+                pool_undo.append((i, pv))
+                if pool[i] == 0:
+                    del pool[i]
+                wv = work.get(i)
+                if wv is not None:
+                    work[i] = wv - c
+                    work_undo.append((i, wv))
+                    if work[i] <= 0:
+                        del work[i]
+            chosen.append(meld)
+            dfs(chosen_tiles + length)
+            chosen.pop()
+            for i, pv in pool_undo:
+                pool[i] = pv
+            for i, wv in work_undo:
+                work[i] = wv
 
-    dfs(Counter(board + rack), must, 0, [])
-    return Play(best[0][1]) if best[0] else None
+    dfs(0)
+    return finish()
 
 
-def _mrv(must: Pool, pool: Pool, by_tile: dict[Tile, list]) -> tuple[Tile | None, int]:
-    """Minimum-remaining-values: the board tile with the fewest still-fitting
-    covering melds. Returns (None, 0) if any board tile has no fit (dead)."""
-    target, tcount = None, None
-    for t in must:
-        cnt = sum(1 for item in by_tile[t] if item[1] <= pool)
-        if cnt == 0:
-            return None, 0
-        if tcount is None or cnt < tcount:
-            target, tcount = t, cnt
-    return target, tcount
+def _greedy_pack(by_size: list, pool: dict[int, int]) -> tuple[int, list[Meld]]:
+    """Maximal disjoint packing of `pool` taking largest melds first. Fast and
+    good enough for leftover rack tiles; returns (tiles, melds)."""
+    pool = dict(pool)
+    tiles = 0
+    melds: list[Meld] = []
+    for pairs, length, _v, meld in by_size:
+        if all(pool.get(i, 0) >= c for i, c in pairs):
+            for i, c in pairs:
+                pool[i] -= c
+            tiles += length
+            melds.append(meld)
+    return tiles, melds
+
+
+def _pack_value(
+    cands: list,
+    pool: dict[int, int],
+    min_value: int,
+    max_nodes: int,
+    nodes: list[int],
+) -> tuple[int, list[Meld]] | None:
+    """Maximize tiles using disjoint melds from `pool` with total value >=
+    min_value (used for the >=30 initial meld). Index-branching DFS, bounded;
+    pool mutated in place with undo."""
+    avail = [cand for cand in cands if all(pool.get(i, 0) >= c for i, c in cand[0])]
+    avail.sort(key=lambda x: x[2], reverse=True)
+    best: list[tuple[int, list[Meld]] | None] = [None]
+
+    def rec(
+        i: int, pool: dict[int, int], tiles: int, value: int, chosen: list[Meld], pool_count: int
+    ) -> None:
+        if nodes[0] > max_nodes:
+            return
+        nodes[0] += 1
+        if best[0] is not None and tiles + pool_count <= best[0][0]:
+            return
+        if value >= min_value and (best[0] is None or tiles > best[0][0]):
+            best[0] = (tiles, chosen)
+        if i == len(avail):
+            return
+        pairs, length, v, meld = avail[i]
+        if all(pool.get(j, 0) >= c for j, c in pairs):
+            for j, c in pairs:
+                pool[j] -= c
+            rec(i + 1, pool, tiles + length, value + v, chosen + [meld], pool_count - length)
+            for j, c in pairs:
+                pool[j] += c
+        rec(i + 1, pool, tiles, value, chosen, pool_count)
+
+    rec(0, dict(pool), 0, 0, [], sum(pool.values()))
+    return best[0]
 
 
 def _greedy_cover(
-    pool: Pool, must: Pool, by_tile: dict[Tile, list], board_count: int
-) -> tuple[int, list[Meld]] | None:
-    """Cheap non-backtracking cover of `must` (largest meld first), used as a
-    baseline so the solver returns a play whenever one is easy to find. Uses the
-    full board+rack pool, so it may spend rack tiles to cover the table."""
-    pool = Counter(pool)
+    by_tile: dict[int, list],
+    pool: dict[int, int],
+    must: dict[int, int],
+) -> tuple[int, list[Meld] | None]:
+    """Cheap non-backtracking cover of `must` (largest meld per constrained
+    tile). Baseline so a play is found when one is easy; returns (cover_tiles,
+    melds), or (-1, None) if the cover fails."""
+    pool = dict(pool)
+    work = dict(must)
     chosen: list[Meld] = []
-    work = Counter(must)
     while work:
-        target, _ = _mrv(work, pool, by_tile)
-        if target is None:
-            return None
-        fits = [item for item in by_tile[target] if item[1] <= pool]
+        target = min(work, key=lambda i: len(by_tile[i]))
+        fits = [cand for cand in by_tile[target] if all(pool.get(j, 0) >= c for j, c in cand[0])]
         if not fits:
-            return None
-        c, cm, _v = max(fits, key=lambda it: len(it[0]))
-        pool -= cm
-        work -= cm & work
-        chosen.append(c)
-    total = sum(len(m) for m in chosen)
-    return (total, chosen) if total - board_count >= 1 else None
+            return -1, None
+        pairs, _length, _v, meld = max(fits, key=lambda x: x[1])
+        for j, c in pairs:
+            pool[j] = pool.get(j, 0) - c
+            if pool[j] == 0:
+                del pool[j]
+            if work.get(j, 0) > 0:
+                work[j] -= c
+                if work[j] <= 0:
+                    del work[j]
+        chosen.append(meld)
+    return sum(len(m) for m in chosen), chosen
 
 
-def best_play_for(state: GameState, i: int, max_nodes: int = 200_000) -> Play | None:
+def best_play_for(state: GameState, i: int, max_nodes: int = 15_000) -> Play | None:
     return find_best_play(
         state.board_pool,
         state.racks[i],
@@ -211,7 +277,7 @@ class GameResult:
 
 
 class Game:
-    def __init__(self, n_players: int = 4, *, seed: int | None = None, max_nodes: int = 200_000):
+    def __init__(self, n_players: int = 4, *, seed: int | None = None, max_nodes: int = 15_000):
         self.n = n_players
         self.rng = random.Random(seed)
         self.max_nodes = max_nodes
@@ -303,7 +369,7 @@ def _selftest() -> None:
     def greedy(s: GameState, i: int, n: int) -> Play | None:
         return best_play_for(s, i, n)
 
-    g = Game(n_players=4, seed=1, max_nodes=60_000)
+    g = Game(n_players=4, seed=1, max_nodes=20_000)
     res = g.run([greedy] * 4)
     print(res)
     for line in g.state.log[:8]:
